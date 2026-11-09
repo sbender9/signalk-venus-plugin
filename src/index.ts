@@ -31,6 +31,10 @@ module.exports = function (app: ServerAPI) {
   let needsID = true
   let portalID: string | null = null
   let client: MqttClient | undefined
+  // Per MQTT service, such as tank/20: whether it is ignored as a
+  // non-Victron NMEA 2000 device, and its messages until that is known
+  let n2kIgnored: { [service: string]: boolean } = {}
+  let n2kWaiting: { [service: string]: [string, Buffer][] } = {}
 
   const plugin: Plugin = {
     id: PLUGIN_ID,
@@ -139,6 +143,13 @@ module.exports = function (app: ServerAPI) {
             type: 'number',
             title: 'Interval (in seconds) to poll venus for current values',
             default: 20
+          },
+          ignoreNonVictronN2k: {
+            type: 'boolean',
+            title: 'Ignore non-Victron NMEA 2000 devices',
+            description:
+              "Disable if Signal K doesn't read the CAN port these devices are on",
+            default: true
           },
           useDeviceNames: {
             type: 'boolean',
@@ -273,6 +284,8 @@ module.exports = function (app: ServerAPI) {
       seenMQTTTopics = []
       customNames = {}
       customNameTimeouts = {}
+      n2kIgnored = {}
+      n2kWaiting = {}
       dbusListener = undefined
       needsID = true
       portalID = null
@@ -591,6 +604,8 @@ module.exports = function (app: ServerAPI) {
     client.on('close', () => {
       sentDeltas = {}
       customNames = {}
+      n2kIgnored = {}
+      n2kWaiting = {}
       customNameTimeouts = {}
       if (isVRM === false) {
         needsID = true
@@ -603,7 +618,59 @@ module.exports = function (app: ServerAPI) {
       app.debug(`mqtt reconnect`)
     })
 
-    client.on('message', function (topic, json) {
+    // Hold back the messages of a service until its manufacturer code
+    // arrives, or a full publish ends without it
+    client.on('message', (topic, json) => {
+      if (options.ignoreNonVictronN2k === false || needsID || !json.length) {
+        onMessage(topic, json)
+        return
+      }
+      const [, , type, instance, ...path] = topic.split('/')
+      if (type === 'full_publish_completed') {
+        Object.keys(n2kWaiting).forEach((s) => decideN2k(s, false))
+        onMessage(topic, json)
+        return
+      }
+      const service = `${type}/${instance}`
+      if (path.join('/') === 'Mgmt/N2kManufacturerCode') {
+        let code
+        try {
+          code = JSON.parse(json.toString()).value
+        } catch {
+          // like any other unparsable message: handled in onMessage
+        }
+        decideN2k(service, typeof code === 'number' && code !== 358) // Victron
+      }
+      if (n2kIgnored[service] === false) {
+        onMessage(topic, json)
+      } else if (n2kIgnored[service] === undefined) {
+        if (!n2kWaiting[service]) {
+          const waiting: [string, Buffer][] = []
+          n2kWaiting[service] = waiting
+          // Older Venus OS versions don't publish full_publish_completed
+          setTimeout(() => {
+            if (n2kWaiting[service] === waiting) {
+              decideN2k(service, false)
+            }
+          }, 10 * 1000)
+        }
+        n2kWaiting[service].push([topic, json])
+      }
+    })
+
+    function decideN2k(service: string, ignored: boolean) {
+      if (ignored) {
+        app.debug(`Ignoring non-Victron NMEA 2000 device ${service}`)
+      }
+      n2kIgnored[service] = ignored
+      const waiting = n2kWaiting[service] ?? []
+      delete n2kWaiting[service]
+      if (!ignored) {
+        waiting.forEach(([topic, json]) => onMessage(topic, json))
+      }
+    }
+
+    function onMessage(topic: string, json: Buffer) {
       if (json.length === 0) {
         debug('offline: %s', topic)
         const info = sentDeltas[topic]
@@ -790,7 +857,7 @@ module.exports = function (app: ServerAPI) {
           })
         }
       }
-    })
+    }
 
     onStop.push((_: any) => client!.end())
   }
