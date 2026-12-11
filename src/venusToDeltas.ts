@@ -329,12 +329,15 @@ export function convertErrorToNotification(
     }
   } else {
     let msg
-    if (m.senderName.startsWith('com.victronenergy.solarcharger')) {
-      msg = solarErrorCodeMap[m.value]
+    if (chargerErrorServices.some((s) => m.senderName.startsWith(s))) {
+      msg = chargerErrorCodeMap[m.value]
     }
 
     if (!msg) {
-      msg = `Unknown Error ${m.value}: ${m.text}`
+      // Over MQTT a message has no text: never show "undefined".
+      msg = m.text
+        ? `Unknown Error ${m.value}: ${m.text}`
+        : `Unknown Error ${m.value}`
     }
 
     let method = ['visual', 'sound']
@@ -626,24 +629,125 @@ export function convertSource(msg: Message) {
   return acinSourceMap[Number(msg.value)] || 'unknown'
 }
 
-const solarErrorCodeMap: { [key: number]: string } = {
+/**
+ * Services whose /ErrorCode carries Victron's charger error codes: the GX
+ * decodes it with the same table on its pages for all of them (gui-v2
+ * DevicePage_solarcharger, _charger, _multi, _inverter and _dcdc).
+ */
+const chargerErrorServices = [
+  'com.victronenergy.solarcharger',
+  'com.victronenergy.charger',
+  'com.victronenergy.multi',
+  'com.victronenergy.inverter',
+  'com.victronenergy.dcdc'
+]
+
+/**
+ * The texts the GX shows for those codes, from its own decoder
+ * (victronenergy/veutil src/qt/charger_error.cpp). The codes and their
+ * meaning are also on https://www.victronenergy.com/live/mppt-error-codes.
+ */
+const chargerErrorCodeMap: { [key: number]: string } = {
   0: 'No error',
-  1: 'Battery temperature too high',
-  2: 'Battery voltage too high',
-  3: 'Battery temperature sensor miswired (+)',
-  4: 'Battery temperature sensor miswired (-)',
-  5: 'Battery temperature sensor disconnected',
-  6: 'Battery voltage sense miswired (+)',
-  7: 'Battery voltage sense miswired (-)',
-  8: 'Battery voltage sense disconnected',
-  9: 'Battery voltage wire losses too high',
-  17: 'Charger temperature too high',
-  18: 'Charger over-current',
-  19: 'Charger current polarity reversed',
-  20: 'Bulk time limit reached',
-  22: 'Charger temperature sensor miswired',
-  23: 'Charger temperature sensor disconnected',
-  34: 'Input current too high'
+  1: 'Battery high temperature',
+  2: 'Battery high voltage',
+  3: 'Battery Tsense miswired',
+  4: 'Battery Tsense miswired',
+  5: 'Battery Tsense missing',
+  6: 'Battery Vsense miswired',
+  7: 'Battery Vsense miswired',
+  8: 'Battery Vsense missing',
+  9: 'Battery high wire losses',
+  10: 'Battery low voltage',
+  11: 'Battery high ripple voltage',
+  12: 'Battery low state of charge',
+  13: 'Battery mid-point voltage issue',
+  14: 'Battery temperature too low',
+  15: 'Battery relay fault',
+  16: 'Battery not found',
+  17: 'Charger high temperature',
+  18: 'Charger excessive current',
+  19: 'Charger negative current',
+  20: 'Charger bulk time expired',
+  21: 'Charger current sensor issue',
+  22: 'Internal Tsensor miswired',
+  23: 'Internal Tsensor missing',
+  24: 'Charger fan not detected',
+  25: 'Charger fan over-current',
+  26: 'Charger terminal overheat',
+  27: 'Charger short circuit',
+  28: 'Charger power stage issue',
+  29: 'Over-charge protection',
+  33: 'Input high voltage',
+  34: 'Input excessive current',
+  35: 'Input excessive power',
+  36: 'Input polarity issue',
+  37: 'Input voltage absent',
+  38: 'Input shutdown (no retries)',
+  39: 'Input shutdown (retry)',
+  40: 'Input internal failure',
+  41: 'PV isolation failure',
+  42: 'PV isolation failure',
+  43: 'Ground fault detected',
+  50: 'Inverter overload',
+  51: 'Inverter temp too high',
+  52: 'Inverter peak current',
+  53: 'Inverter internal DC level',
+  54: 'Inverter wrong ACout level',
+  55: 'Inverter powerstage fault',
+  56: 'Inverter powerstage fault',
+  57: 'Inverter connected to AC',
+  58: 'Inverter powerstage fault',
+  59: 'ACIN1 relay test fault',
+  60: 'ACIN2 relay test fault',
+  65: 'Device disappeared',
+  66: 'Incompatible device',
+  67: 'BMS connection lost',
+  68: 'Network misconfigured',
+  69: 'Network misconfigured',
+  70: 'Network misconfigured',
+  71: 'Network misconfigured',
+  72: 'Phase rotation',
+  73: 'Multiple AC inputs',
+  74: 'Too many units in parallel',
+  75: 'Network misconfigured',
+  76: 'Network incomplete',
+  77: 'Settings sync disabled',
+  80: 'PV Input shutdown',
+  81: 'PV Input shutdown',
+  82: 'PV Input shutdown',
+  83: 'PV Input shutdown',
+  84: 'PV Input shutdown',
+  85: 'PV Input shutdown',
+  86: 'PV Input shutdown',
+  87: 'PV Input shutdown',
+  113: 'Memory write error',
+  114: 'CPU temperature too high',
+  115: 'Communication lost',
+  116: 'Calibration data lost',
+  117: 'Incompatible firmware',
+  118: 'Incompatible hardware',
+  119: 'Settings invalid',
+  120: 'Reference voltage failed',
+  121: 'Tester fail',
+  122: 'History invalid',
+  123: 'kWh counters invalid',
+  150: 'Battery high temperature',
+  151: 'Battery temperature too low',
+  160: 'Charger high temperature',
+  161: 'Charger short circuit',
+  162: 'Charger power stage issue',
+  180: 'Charger pre-charge failed',
+  200: 'DC voltage error',
+  201: 'DC voltage error',
+  202: 'GFCI sensor error',
+  203: '3V3 supply error',
+  205: '5V supply error',
+  212: '12V supply error',
+  215: '15V supply error',
+  220: 'Charger solar relay failed',
+  221: 'Charger solar short',
+  222: 'Charger solar connect failed'
 }
 
 export function kWhToJoules(m: Message) {
