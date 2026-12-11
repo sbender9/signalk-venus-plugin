@@ -1,6 +1,6 @@
 {
   "name": "signalk-venus-plugin",
-  "version": "2.5.0-beta.2",
+  "version": "2.5.0-beta.3",
   "description": "Victron Venus-SignalK Integration",
   "main": "dist/index.js",
   "dependencies": {
