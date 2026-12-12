@@ -181,9 +181,16 @@ module.exports = function (app: ServerAPI) {
                     'com.victronenergy.battery',
                     'com.victronenergy.tank',
                     'com.victronenergy.solarcharger',
-                    'com.victronenergy.vebus'
+                    'com.victronenergy.vebus',
+                    'com.victronenergy.motordrive'
                   ],
-                  enumNames: ['Battery', 'Tank', 'Solar Charger', 'VE.Bus']
+                  enumNames: [
+                    'Battery',
+                    'Tank',
+                    'Solar Charger',
+                    'VE.Bus',
+                    'Motor Drive'
+                  ]
                 },
 
                 venusId: {
@@ -495,8 +502,13 @@ module.exports = function (app: ServerAPI) {
   }
 
   function setupSubscription(options: any, client: MqttClient) {
+    // a local install already subscribed to N/+/+/# on connect; a second,
+    // overlapping subscription makes the broker deliver every message twice
+    const subscribeToPortal = options.installType === 'vrm'
     client.publish(`R/${portalID}/system/0/Serial`, '')
-    client.subscribe(`N/${portalID}/+/#`)
+    if (subscribeToPortal) {
+      client.subscribe(`N/${portalID}/+/#`)
+    }
     if (options.pollInterval !== -1) {
       if (pollInterval) {
         clearInterval(pollInterval)
@@ -511,7 +523,9 @@ module.exports = function (app: ServerAPI) {
       keepAlive = setInterval(() => {
         app.debug('sending keep alive')
         client.publish(`R/${portalID}/system/0/Serial`, '')
-        client.subscribe(`N/${portalID}/+/#`)
+        if (subscribeToPortal) {
+          client.subscribe(`N/${portalID}/+/#`)
+        }
       }, 50 * 1000)
     }
   }
@@ -547,8 +561,12 @@ module.exports = function (app: ServerAPI) {
 
     debug('using mqtt url %s', url)
 
+    const initialReconnectPeriod = 1000
+    const maxReconnectPeriod = 60000
+
     const connectOptions: any = {
-      rejectUnauthorized: false
+      rejectUnauthorized: false,
+      reconnectPeriod: initialReconnectPeriod
     }
 
     if (password && password.length) {
@@ -569,6 +587,7 @@ module.exports = function (app: ServerAPI) {
     app.debug(`connecting to ${url}`)
 
     client.on('connect', function () {
+      client!.options.reconnectPeriod = initialReconnectPeriod
       app.debug(`connected to ${url}`)
       app.setPluginStatus(`Connected to ${url}`)
 
@@ -600,7 +619,10 @@ module.exports = function (app: ServerAPI) {
     })
 
     client.on('reconnect', () => {
-      app.debug(`mqtt reconnect`)
+      const currentPeriod = client!.options.reconnectPeriod as number
+      const nextPeriod = Math.min(currentPeriod * 2, maxReconnectPeriod)
+      client!.options.reconnectPeriod = nextPeriod
+      app.debug(`mqtt reconnect (next attempt in ${nextPeriod / 1000}s)`)
     })
 
     client.on('message', function (topic, json) {

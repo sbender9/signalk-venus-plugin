@@ -64,6 +64,13 @@ export type VenusToSignalKRegExMapping = {
   mappings: VenusToSignalKMapping[]
 }
 
+// com.victronenergy.motordrive reports under the SignalK propulsion tree,
+// not electrical.*, so it gets its own path builder.
+const propulsionPath = (m: Message, name: string) =>
+  m.senderName.startsWith('com.victronenergy.motordrive')
+    ? `propulsion.${m.instanceName}.${name}`
+    : undefined
+
 export const getMappings = (
   app: ServerAPI,
   options: any,
@@ -92,6 +99,21 @@ export const getMappings = (
         }
       }
     ],
+    '/Count': {
+      path: (m) => {
+        return m.senderName.startsWith('com.victronenergy.pulsemeter')
+          ? makePath(m, `${m.instanceName}.count`)
+          : undefined
+      }
+    },
+    '/Aggregate': {
+      path: (m) => {
+        return m.senderName.startsWith('com.victronenergy.pulsemeter')
+          ? makePath(m, `${m.instanceName}.aggregate`)
+          : undefined
+      },
+      units: 'm3'
+    },
     '/Settings/SystemSetup/SystemName': {
       path: (m) => {
         return makePath(m, `name`)
@@ -176,6 +198,30 @@ export const getMappings = (
       },
       conversion: celsiusToKelvin,
       units: 'K'
+    },
+    '/Motor/RPM': {
+      path: (m) => propulsionPath(m, 'revolutions'),
+      conversion: (m: Message) => Number(m.value) / 60,
+      units: 'Hz'
+    },
+    '/Motor/Temperature': {
+      path: (m) => propulsionPath(m, 'temperature'),
+      conversion: celsiusToKelvin,
+      units: 'K'
+    },
+    '/Controller/Temperature': {
+      path: (m) => propulsionPath(m, 'controllerTemperature'),
+      conversion: celsiusToKelvin,
+      units: 'K'
+    },
+    // newton metres, as shown on the Cerbo GX boat page
+    '/Motor/Torque': {
+      path: (m) => propulsionPath(m, 'torque'),
+      units: 'Nm'
+    },
+    // raw direction code (0 = neutral, 1 and 2 = the two drive directions)
+    '/Motor/Direction': {
+      path: (m) => propulsionPath(m, 'direction')
     },
     '/Dc/0/MidVoltageDeviation': {
       path: (m) => {
@@ -698,7 +744,11 @@ export const getMappings = (
           return `electrical.${m.venusName}.acSource`
         },
         conversion: convertSource,
-        requiresInstance: false
+        requiresInstance: false,
+        meta: {
+          description:
+            'Active AC input of the Victron system: grid, genset (generator), shore (shore power), battery when inverting, or unknown.'
+        }
       },
       {
         path: (m) => {
@@ -948,7 +998,11 @@ export const getMappings = (
         return `electrical.${m.venusName}.totalPanelPower`
       },
       requiresInstance: false,
-      units: 'W'
+      units: 'W',
+      meta: {
+        description:
+          'Total power produced by all solar chargers of the Victron system.'
+      }
     },
     '/Course': {
       path: 'navigation.courseOverGroundTrue',
@@ -1033,7 +1087,11 @@ export const getMappings = (
           return `electrical.${m.venusName}.state`
         },
         conversion: convertSystemState,
-        requiresInstance: false
+        requiresInstance: false,
+        meta: {
+          description:
+            'State of the Victron system, such as bulk, absorption, float, inverting or battery sustain.'
+        }
       },
       {
         path: (m) => {
