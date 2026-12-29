@@ -38,4 +38,4 @@ jobs:
               npm publish --tag beta
             else
               npm publish --access public
-          fi    
+          fi
