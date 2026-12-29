@@ -45,6 +45,13 @@
     "watch": "tsc --watch --pretty false",
     "ci-test": "npm run build && npm run ci-lint && npm test"
   },
+  "signalk": {
+    "appIcon": "./assets/icon.png",
+    "screenshots": [
+      "./docs/screenshots/connections.png",
+      "./docs/screenshots/paths.png"
+    ]
+  },
   "keywords": [
     "signalk-node-server-plugin"
   ],

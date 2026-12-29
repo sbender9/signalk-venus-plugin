@@ -4,6 +4,8 @@ This code is a [Signal K Node Server](https://github.com/SignalK/signalk-server-
 reads data from a Victron GX-device, such as the
 [Cerbo GX](https://www.victronenergy.com/panel-systems-remote-monitoring/cerbo-gx) into signalk-server.
 
+![A GX device connected to the Victron system and to Signal K](./docs/screenshots/connections.png)
+
 Besides using the Cerbo GX, or any of the other commercially available GX devices, it is also
 possible to run [Venus OS](https://github.com/victronenergy/venus/wiki) on a
 [RaspberryPi2 or 3](https://github.com/victronenergy/venus/wiki/raspberrypi-install-venus-image),
