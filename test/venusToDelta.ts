@@ -1,10 +1,9 @@
-import { expect } from 'chai'
+import { describe, it, expect } from 'vitest'
 import fs from 'fs'
 //import readline from 'readline'
-import { VenusToSignalK } from '../src/venusToDeltas'
-import { ServerAPI } from '@signalk/server-api'
-import { Message } from '../src/venusToDeltas'
-import { PutConfirmChange, PutConversion } from '../src/mappings'
+import { VenusToSignalK } from '../src/venusToDeltas.js'
+import type { Delta, ServerAPI } from '@signalk/server-api'
+import { Message } from '../src/venusToDeltas.js'
 
 const files = [
   /*
@@ -71,7 +70,7 @@ files.forEach((item) => {
 
   const putRegistrations: string[] = []
 
-  describe(`to delta from file ${item.file}`, async () => {
+  describe(`to delta from file ${item.file}`, () => {
     const reportFile = `./test/${item.name}.missing.report`
     fs.rmSync(reportFile, { force: true })
     const vsk = new VenusToSignalK(
@@ -79,21 +78,14 @@ files.forEach((item) => {
         getSelfPath: (_path: string) => undefined
       } as ServerAPI,
       {},
-      {},
-      (
-        path: string,
-        _m: Message,
-        _converter: PutConversion | undefined,
-        _confirmChange: PutConfirmChange | undefined,
-        _putPath: string | undefined
-      ) => {
+      (path, _m, _converter, _confirmChange, _putPath) => {
         console.log(`got put registration ${path}`)
         putRegistrations.push(path)
       }
     )
 
-    const content: string = fs.readFileSync(item.file, 'utf-8')
-    const lines: string[] = content.split(/\r?\n/)
+    const content = fs.readFileSync(item.file, 'utf-8')
+    const lines = content.split(/\r?\n/)
 
     lines.forEach((line, index) => {
       //console.log(`input ${line}`)
@@ -101,20 +93,14 @@ files.forEach((item) => {
         return
       }
       try {
-        const data = JSON.parse(line)
+        const data = JSON.parse(line) as { message: Message; deltas: Delta[] }
 
         if (data.deltas.length === 0) {
           fs.appendFileSync(reportFile, `${JSON.stringify(data.message)}\n`)
         }
 
-        it(`${data.message.senderName}:${data.message.path} line ${index + 1}`, (done) => {
-          try {
-            const deltas = vsk.toDelta(data.message)
-            expect(deltas).to.deep.equal(data.deltas)
-            done()
-          } catch (error) {
-            done(error)
-          }
+        it(`${data.message.senderName}:${data.message.path} line ${index + 1}`, () => {
+          expect(vsk.toDelta(data.message)).to.deep.equal(data.deltas)
         })
       } catch (error) {
         console.error(
@@ -125,7 +111,7 @@ files.forEach((item) => {
     })
   })
 
-  describe(`put registrations for ${item.file}`, async () => {
+  describe(`put registrations for ${item.file}`, () => {
     it(`works`, () => {
       /*
       console.log(

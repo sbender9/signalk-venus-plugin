@@ -1,9 +1,10 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import { ServerAPI } from '@signalk/server-api'
+import type { ServerAPI, Value, MetaValue } from '@signalk/server-api'
+import type { Config } from './config.js'
 import camelcase from 'camelcase'
 
 import {
-  Message,
+  type Message,
+  type MappingState,
   makePath,
   celsiusToKelvin,
   percentToRatio,
@@ -26,12 +27,16 @@ import {
   convertSource,
   convertRunningByConditionCode,
   convertSystemState,
-  mapInputState
-} from './venusToDeltas'
+  mapInputState,
+  valueText
+} from './venusToDeltas.js'
 
-export type PutConversion = (value: any, input: any) => any
+const hasText = (value: Value): value is string =>
+  typeof value === 'string' && value.length > 0
+
+export type PutConversion = (value: Value, path: string) => Value | undefined
 export type PutPath = (m: Message) => string
-export type PutConfirmChange = (value: any, input: any) => boolean
+export type PutConfirmChange = (current: Value, requested: Value) => boolean
 
 export type PutSupport = {
   conversion?: PutConversion
@@ -39,11 +44,14 @@ export type PutSupport = {
   confirmChange?: PutConfirmChange
 }
 
+// Victron and switch clients read extra meta keys (onColor, order, type, possibleValues).
+export type VenusMeta = MetaValue & Record<string, unknown>
+
 export type MappingConversion = (
-  value: any,
+  m: Message,
   path: string,
   forInverter?: boolean
-) => any
+) => Value | undefined
 
 export type VenusToSignalKMapping = {
   path: ((m: Message) => string | undefined) | string
@@ -51,13 +59,14 @@ export type VenusToSignalKMapping = {
   units?: string
   conversion?: MappingConversion
   sendNulls?: boolean
-  meta?: any | ((m: Message) => any)
+  meta?: VenusMeta | ((m: Message) => VenusMeta | undefined)
   putSupport?: (m: Message) => PutSupport | undefined
 }
 
-export type VenusToSignalKMappings = {
-  [key: string]: VenusToSignalKMapping | VenusToSignalKMapping[]
-}
+export type VenusToSignalKMappings = Record<
+  string,
+  VenusToSignalKMapping | VenusToSignalKMapping[]
+>
 
 export type VenusToSignalKRegExMapping = {
   regex: RegExp
@@ -73,14 +82,14 @@ const propulsionPath = (m: Message, name: string) =>
 
 export const getMappings = (
   app: ServerAPI,
-  options: any,
-  state: any
+  options: Partial<Config>,
+  state: MappingState
 ): VenusToSignalKMappings => {
-  return {
+  const mappings: VenusToSignalKMappings = {
     '/CustomName': [
       {
         path: (m) => {
-          return m.value && m.value.length > 0
+          return hasText(m.value)
             ? m.senderName.startsWith('com.victronenergy.temperature')
               ? getTemperaturePath(m, options, 'name')
               : makePath(m, `${m.instanceName}.name`)
@@ -90,12 +99,11 @@ export const getMappings = (
       {
         path: (m) => {
           if (m.senderName.startsWith('com.victronenergy.vebus')) {
-            return (
-              m.value &&
-              m.value.length > 0 &&
-              makePath(m, `${m.instanceName}.name`, true)
-            )
+            return hasText(m.value)
+              ? makePath(m, `${m.instanceName}.name`, true)
+              : undefined
           }
+          return undefined
         }
       }
     ],
@@ -464,8 +472,8 @@ export const getMappings = (
           if (m.senderName.startsWith('com.victronenergy.vebus')) {
             return {
               conversion: convertVeBusModeString,
-              confirmChange: (value: any, input: any) => {
-                return convertVeBusMode(input) === value
+              confirmChange: (current: Value, requested: Value) => {
+                return convertVeBusMode(requested) === current
               }
             }
           }
@@ -500,7 +508,7 @@ export const getMappings = (
         },
         putSupport: (_m) => {
           return {
-            conversion: (value: any) => {
+            conversion: (value: Value) => {
               return value === 1 || value === 'on' ? 1 : 0
             }
           }
@@ -512,7 +520,8 @@ export const getMappings = (
     ],
     '/ErrorCode': {
       path: (m) => {
-        return 'notifications.' + makePath(m, `${m.instanceName}.error`)
+        const path = makePath(m, `${m.instanceName}.error`)
+        return path === undefined ? undefined : `notifications.${path}`
       },
       conversion: (m, path) => convertErrorToNotification(app, m, path)
     },
@@ -569,7 +578,7 @@ export const getMappings = (
           : getTemperaturePath(m, options, 'pressure')
       },
       conversion: (msg) => {
-        return msg.value * 100 // hPa -> Pa
+        return Number(msg.value) * 100 // hPa -> Pa
       },
       units: 'Pa'
     },
@@ -954,8 +963,8 @@ export const getMappings = (
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
-            return value === 1 || value == true || value === 'on' ? 1 : 0
+          conversion: (value: Value) => {
+            return value === 1 || value === true || value === 'on' ? 1 : 0
           }
         }
       },
@@ -965,8 +974,8 @@ export const getMappings = (
       path: (options.relayPath1 || 'electrical.switches.venus-1') + '.state',
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
-            return value === 1 || value == true || value === 'on' ? 1 : 0
+          conversion: (value: Value) => {
+            return value === 1 || value === true || value === 'on' ? 1 : 0
           }
         }
       },
@@ -1029,7 +1038,7 @@ export const getMappings = (
           (options.usePosition === undefined || options.usePosition)
         ) {
           return {
-            latitude: msg.value,
+            latitude: state.lastLat,
             longitude: state.lastLon,
             altitude: state.lastAltitude
           }
@@ -1047,7 +1056,7 @@ export const getMappings = (
         ) {
           return {
             latitude: state.lastLat,
-            longitude: msg.value,
+            longitude: state.lastLon,
             altitude: state.lastAltitude
           }
         }
@@ -1120,7 +1129,7 @@ export const getMappings = (
           return makePath(m, `${m.instanceName}.engineSpeedHz`)
         },
         conversion: (msg) => {
-          return msg.value * 0.016666666666667
+          return Number(msg.value) * 0.016666666666667
         },
         units: 'Hz'
       }
@@ -1132,7 +1141,7 @@ export const getMappings = (
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1144,7 +1153,7 @@ export const getMappings = (
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1176,7 +1185,7 @@ export const getMappings = (
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1188,7 +1197,7 @@ export const getMappings = (
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1200,7 +1209,7 @@ export const getMappings = (
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1246,11 +1255,11 @@ export const getMappings = (
         return makePath(m, `${m.instanceName}.manualStart`)
       },
       conversion: (msg) => {
-        return msg.value == 1 ? true : false
+        return Number(msg.value) === 1
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1271,7 +1280,7 @@ export const getMappings = (
         return makePath(m, `${m.instanceName}.quietHours`)
       },
       conversion: (msg) => {
-        return msg.value == 1 ? true : false
+        return Number(msg.value) === 1
       },
       units: 'bool'
     },
@@ -1280,11 +1289,11 @@ export const getMappings = (
         return makePath(m, `${m.instanceName}.autoStartEnabled`)
       },
       conversion: (msg) => {
-        return msg.value == 1 ? true : false
+        return Number(msg.value) === 1
       },
       putSupport: (_m) => {
         return {
-          conversion: (value: any) => {
+          conversion: (value: Value) => {
             return value === 1 || value === true ? 1 : 0
           }
         }
@@ -1371,12 +1380,11 @@ export const getMappings = (
     },
     */
   }
+
+  return mappings
 }
 
-export const getDIMappings = (
-  _app: any,
-  _options: any
-): VenusToSignalKMappings => {
+export const getDIMappings = (): VenusToSignalKMappings => {
   return {
     '/Count': {
       path: (m) => {
@@ -1425,9 +1433,9 @@ export const getDIMappings = (
 }
 
 export const getRegExMappings = (
-  app: any,
-  _options: any,
-  state: any
+  app: ServerAPI,
+  options: Partial<Config>,
+  state: MappingState
 ): VenusToSignalKRegExMapping[] => {
   return [
     {
@@ -1450,53 +1458,35 @@ export const getRegExMappings = (
 }
 
 const getSwitchChannelIndex = (m: Message): string => {
-  return m.path.split('/')[2]
+  return m.path.split('/')[2] ?? ''
 }
 
-const getSwitchNameMapping = (app: ServerAPI, state: any) => {
+const getSwitchNameMapping = (_app: ServerAPI, state: MappingState) => {
   return [
     {
       units: 'string',
       path: (m: Message) => {
-        const index = getSwitchChannelIndex(m)
-        if (state.switchNames === undefined) {
-          state.switchNames = {}
-        }
-        if (state.switchNames[m.senderName] === undefined) {
-          state.switchNames[m.senderName] = {}
-        }
-        if (state.switchNames[m.senderName][index] === undefined) {
-          state.switchNames[m.senderName][index] = m.value
-        }
+        const names = (state.switchNames[m.senderName] ??= {})
+        names[getSwitchChannelIndex(m)] ??= valueText(m.value)
         return undefined
       }
     }
   ]
 }
 
-const getSwitchSettingsMapping = (app: ServerAPI, state: any) => {
+const getSwitchSettingsMapping = (app: ServerAPI, state: MappingState) => {
   return [
     {
       units: 'string',
       path: (m: Message) => {
         const parts = m.path.split('/')
-        const index = parts[2]
-        const setting = parts[4]
-        const prevState = JSON.stringify(
-          state.switchSettings?.[m.senderName]?.[index]
-        )
+        const index = parts[2] ?? ''
+        const setting = parts[4] ?? ''
+        const channels = (state.switchSettings[m.senderName] ??= {})
+        const settings = (channels[index] ??= {})
+        const prevState = JSON.stringify(settings)
 
-        if (state.switchSettings === undefined) {
-          state.switchSettings = {}
-        }
-        if (state.switchSettings[m.senderName] === undefined) {
-          state.switchSettings[m.senderName] = {}
-        }
-        if (state.switchSettings[m.senderName][index] === undefined) {
-          state.switchSettings[m.senderName][index] = {}
-        }
-
-        state.switchSettings[m.senderName][index][setting] = m.value
+        settings[setting] = m.value
 
         const path = makeSwitchPath(
           app,
@@ -1505,14 +1495,9 @@ const getSwitchSettingsMapping = (app: ServerAPI, state: any) => {
           m.switchType !== 2 ? 'switchValue' : 'dimmingLevel'
         )
 
-        if (
-          path &&
-          prevState !==
-            JSON.stringify(state.switchSettings?.[m.senderName]?.[index])
-        ) {
-          state.knownPaths = state.knownPaths?.filter(
-            (item: string) => item !== path
-          )
+        // a changed setting changes the meta, which is sent again for a path not yet known
+        if (path && prevState !== JSON.stringify(settings)) {
+          state.knownPaths = state.knownPaths.filter((item) => item !== path)
         }
 
         return undefined
@@ -1521,95 +1506,91 @@ const getSwitchSettingsMapping = (app: ServerAPI, state: any) => {
   ]
 }
 
+const switchSettings = (state: MappingState, m: Message) =>
+  state.switchSettings[m.senderName]?.[getSwitchChannelIndex(m)]
+
+const switchDisplayName = (state: MappingState, m: Message) => {
+  const name = state.switchNames[m.senderName]?.[getSwitchChannelIndex(m)]
+  const customName = switchSettings(state, m)?.CustomName
+  if (typeof customName !== 'string') {
+    return undefined
+  }
+  return customName.length > 0 ? customName : name
+}
+
 const makeSwitchPath = (
-  app: ServerAPI,
-  state: any,
+  _app: ServerAPI,
+  state: MappingState,
   m: Message,
   prop: string
 ) => {
-  const index = getSwitchChannelIndex(m)
-  const name = state.switchNames?.[m.senderName]?.[index]
-  const customName = state.switchSettings?.[m.senderName]?.[index]?.CustomName
-
-  if (
-    customName !== undefined &&
-    (customName.length > 0 || name !== undefined)
-  ) {
-    const bankName = m.senderName.startsWith('com.victronenergy.system')
-      ? 'gx'
-      : m.instanceName
-    return `electrical.switches.${bankName}.${camelcase(customName.length > 0 ? customName : name)}.${prop}`
+  const displayName = switchDisplayName(state, m)
+  if (displayName === undefined) {
+    return undefined
   }
+  const bankName = m.senderName.startsWith('com.victronenergy.system')
+    ? 'gx'
+    : m.instanceName
+  return `electrical.switches.${bankName}.${camelcase(displayName)}.${prop}`
 }
 
-const getSwitchMeta = (app: ServerAPI, state: any, m: Message) => {
-  const index = getSwitchChannelIndex(m)
-  const name = state.switchNames?.[m.senderName]?.[index]
-  const settings = state.switchSettings?.[m.senderName]?.[index]
-  const customName = settings?.CustomName
-
-  const meta: any = {}
-
-  if (
-    customName !== undefined &&
-    (customName.length > 0 || name !== undefined)
-  ) {
-    meta.displayName = customName.length > 0 ? customName : name
-  }
-  return Object.keys(meta).length > 0 ? meta : undefined
+const getSwitchMeta = (
+  _app: ServerAPI,
+  state: MappingState,
+  m: Message
+): VenusMeta | undefined => {
+  const displayName = switchDisplayName(state, m)
+  return displayName === undefined ? undefined : { displayName }
 }
 
-const getDimmingSwitchMeta = (app: ServerAPI, state: any, m: Message) => {
-  const index = getSwitchChannelIndex(m)
-  const settings = state.switchSettings?.[m.senderName]?.[index]
-  const type = m.switchType
+type PossibleValue = { title: string; value: number }
 
-  let meta: any = getSwitchMeta(app, state, m)
-  if (meta === undefined) {
-    meta = {}
-  }
+const getDimmingSwitchMeta = (
+  app: ServerAPI,
+  state: MappingState,
+  m: Message
+) => {
+  const settings = switchSettings(state, m) ?? {}
+  const meta: VenusMeta = getSwitchMeta(app, state, m) ?? {}
+  const min = Number(settings.DimmingMin)
+  const max = Number(settings.DimmingMax)
+  const step = Number(settings.StepSize)
 
-  if (type !== undefined) {
-    if (type === 8 || type === 7) {
-      // Numeric input box or basic slider
-      meta.rangeMin = settings.DimmingMin
-      meta.rangeMax = settings.DimmingMax
-      meta.stepSize = settings.StepSize
-      meta.units = settings.Unit
-
-      meta.type = 'multiple'
-      meta.possibleValues = []
-      for (
-        let i = settings.DimmingMin;
-        i <= settings.DimmingMax;
-        i += settings.StepSize
-      ) {
-        meta.possibleValues.push({ title: i.toString(), value: i })
-      }
-    } else if (type === 4) {
-      // stepped switch
-      meta.type = 'multiple'
-      meta.possibleValues = [{ title: 'Off', value: 0 }]
-      for (let i = 1; i <= settings.DimmingMax; i++) {
-        meta.possibleValues.push({ title: i.toString(), value: i })
-      }
-    } else if (type === 6) {
-      // drop down
-      if (settings.Labels) {
-        meta.type = 'multiple'
-        meta.possibleValues = []
-        let i = 0
-        settings.Labels.forEach((label: string) => {
-          meta.possibleValues.push({ title: label, value: i++ })
-        })
+  if (m.switchType === 8 || m.switchType === 7) {
+    // Numeric input box or basic slider
+    meta.rangeMin = settings.DimmingMin
+    meta.rangeMax = settings.DimmingMax
+    meta.stepSize = settings.StepSize
+    meta.units = typeof settings.Unit === 'string' ? settings.Unit : undefined
+    meta.type = 'multiple'
+    const possibleValues: PossibleValue[] = []
+    if (step > 0) {
+      for (let i = min; i <= max; i += step) {
+        possibleValues.push({ title: i.toString(), value: i })
       }
     }
+    meta.possibleValues = possibleValues
+  } else if (m.switchType === 4) {
+    // stepped switch
+    const possibleValues: PossibleValue[] = [{ title: 'Off', value: 0 }]
+    for (let i = 1; i <= max; i++) {
+      possibleValues.push({ title: i.toString(), value: i })
+    }
+    meta.type = 'multiple'
+    meta.possibleValues = possibleValues
+  } else if (m.switchType === 6 && Array.isArray(settings.Labels)) {
+    // drop down
+    meta.type = 'multiple'
+    meta.possibleValues = (settings.Labels as Value[]).map((label, value) => ({
+      title: valueText(label),
+      value
+    }))
   }
 
   return Object.keys(meta).length > 0 ? meta : undefined
 }
 
-const getSwitchStateMapping = (app: ServerAPI, state: any) => {
+const getSwitchStateMapping = (app: ServerAPI, state: MappingState) => {
   return [
     {
       units: 'bool',
@@ -1617,19 +1598,17 @@ const getSwitchStateMapping = (app: ServerAPI, state: any) => {
         return makeSwitchPath(app, state, m, 'state')
       },
       conversion: (msg: Message) => {
-        return msg.value == 1 ? true : false
+        return Number(msg.value) === 1
       },
       meta: (m: Message) => getSwitchMeta(app, state, m),
       putSupport: (m: Message) => {
         return {
-          conversion: (value: any) => {
-            return value === 1 || value == true || value === 'on' ? 1 : 0
+          conversion: (value: Value) => {
+            return value === 1 || value === true || value === 'on' ? 1 : 0
           },
-          confirmChange: (value: any, input: any) => {
-            const expected = input === 1
-            return m.switchType === 0 // momentary'
-              ? true
-              : value === expected
+          confirmChange: (current: Value, requested: Value) => {
+            // a momentary switch is back off before it can be confirmed
+            return m.switchType === 0 || current === (requested === 1)
           }
         }
       }
@@ -1637,7 +1616,7 @@ const getSwitchStateMapping = (app: ServerAPI, state: any) => {
   ]
 }
 
-const getSwitchDimmingMapping = (app: ServerAPI, state: any) => {
+const getSwitchDimmingMapping = (app: ServerAPI, state: MappingState) => {
   return [
     {
       units: 'ratio',
@@ -1647,18 +1626,18 @@ const getSwitchDimmingMapping = (app: ServerAPI, state: any) => {
           : undefined
       },
       conversion: (msg: Message) => {
-        return msg.value / 100
+        return Number(msg.value) / 100
       },
       meta: (m: Message) => {
         return m.switchType === 2 ? getSwitchMeta(app, state, m) : undefined
       },
       putSupport: (_m: Message) => {
         return {
-          conversion: (value: any) => {
-            return Math.round(value * 100)
+          conversion: (value: Value) => {
+            return Math.round(Number(value) * 100)
           },
-          confirmChange: (value: any, input: any) => {
-            return value === input / 100
+          confirmChange: (current: Value, requested: Value) => {
+            return current === Number(requested) / 100
           }
         }
       }
@@ -1674,7 +1653,7 @@ const getSwitchDimmingMapping = (app: ServerAPI, state: any) => {
           ? getDimmingSwitchMeta(app, state, m)
           : undefined
       },
-      putSupport: (_m: any) => {
+      putSupport: (_m: Message) => {
         return {}
       }
     }

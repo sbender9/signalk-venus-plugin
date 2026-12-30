@@ -1,19 +1,24 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-
 import Debug from 'debug'
-import { ServerAPI, Delta, SourceRef, Path } from '@signalk/server-api'
-import fs from 'fs'
+import type {
+  ServerAPI,
+  Delta,
+  SourceRef,
+  Path,
+  Value,
+  MetaValue
+} from '@signalk/server-api'
+import fs from 'node:fs'
+import type { Config } from './config.js'
 
 import {
   getMappings,
   getDIMappings,
   getRegExMappings,
-  VenusToSignalKMappings,
   VenusToSignalKMapping,
   PutConversion,
   PutConfirmChange,
   VenusToSignalKRegExMapping
-} from './mappings'
+} from './mappings.js'
 
 const debug = Debug('signalk-venus-plugin:venusToDeltas')
 
@@ -23,44 +28,79 @@ export type Message = {
   instanceName: string
   senderName: string
   topic?: string
-  value: any
+  value: Value
   text?: string
   fluidType?: number
   temperatureType?: number
   switchType?: number
 }
 
+export type SwitchSettings = Record<string, Record<string, Value>>
+
+/** What the mappings remember between messages. */
+export type MappingState = {
+  knownPaths: string[]
+  knownSenders: string[]
+  sentModeMeta: boolean
+  lastLat?: Value
+  lastLon?: Value
+  lastAltitude?: Value
+  switchNames: Record<string, Record<string, string>>
+  switchSettings: Record<string, SwitchSettings>
+}
+
+export type PutRegistrar = (
+  path: string,
+  m: Message,
+  converter: PutConversion | undefined,
+  confirmChange: PutConfirmChange | undefined,
+  putPath: string | undefined
+) => void
+
+type Notification = { state: string; message: string; method?: string[] }
+
+/** A value as text, for messages and for state maps without an entry. */
+export function valueText(value: Value | undefined): string {
+  return typeof value === 'object' && value !== null
+    ? JSON.stringify(value)
+    : String(value)
+}
+
+function existingNotification(
+  app: ServerAPI,
+  path: string
+): Notification | undefined {
+  const existing = app.getSelfPath(path) as { value?: Notification } | undefined
+  return existing?.value
+}
+
 export class VenusToSignalK {
-  private venusToSignalKMapping: VenusToSignalKMappings = {}
-  private digitalInputsMappings: VenusToSignalKMappings = {}
+  private venusToSignalKMapping: Record<string, VenusToSignalKMapping[]> = {}
+  private digitalInputsMappings: Record<string, VenusToSignalKMapping[]> = {}
   private regexMappings: VenusToSignalKRegExMapping[] = []
-  private unmatchedPaths: string[] = []
-  private makeTestLog: boolean = false
-  private logged: string[] = []
+  private unmatchedPaths = new Set<string>()
+  private makeTestLog = false
+  private logged = new Set<string>()
+  private state: MappingState = {
+    knownPaths: [],
+    knownSenders: [],
+    sentModeMeta: false,
+    switchNames: {},
+    switchSettings: {}
+  }
 
   constructor(
     private app: ServerAPI,
-    private options: any,
-    private state: any,
-    private putRegistrar: (
-      path: string,
-      m: Message,
-      converter: PutConversion | undefined,
-      confirmChange: PutConfirmChange | undefined,
-      putPath: string | undefined
-    ) => void
+    private options: Partial<Config>,
+    private putRegistrar?: PutRegistrar
   ) {
-    state.knownPaths = []
-    state.knownSenders = []
-    state.sentModeMeta = false
-    state.loggedUnknowns = []
-
+    const state = this.state
     for (const [key, value] of Object.entries(
       getMappings(app, options, state)
     )) {
       this.venusToSignalKMapping[key] = !Array.isArray(value) ? [value] : value
     }
-    for (const [key, value] of Object.entries(getDIMappings(app, options))) {
+    for (const [key, value] of Object.entries(getDIMappings())) {
       this.digitalInputsMappings[key] = !Array.isArray(value) ? [value] : value
     }
 
@@ -76,14 +116,11 @@ export class VenusToSignalK {
       return deltas
     }
 
-    if (m.senderName && this.state.knownSenders.indexOf(m.senderName) == -1) {
+    if (!this.state.knownSenders.includes(m.senderName)) {
       this.state.knownSenders.push(m.senderName)
     }
 
-    if (
-      this.options.ignoredSenders &&
-      this.options.ignoredSenders.indexOf(m.senderName) != -1
-    ) {
+    if (this.options.ignoredSenders?.includes(m.senderName)) {
       return deltas
     }
 
@@ -96,138 +133,131 @@ export class VenusToSignalK {
       return deltas
     }
 
-    let mappings: VenusToSignalKMapping[] | undefined = undefined
-
-    if (this.unmatchedPaths.indexOf(m.path) !== -1) {
+    if (this.unmatchedPaths.has(m.path)) {
       return deltas
     }
 
+    let mappings: VenusToSignalKMapping[] | undefined
     if (m.senderName.startsWith('com.victronenergy.digitalinput')) {
-      mappings = this.digitalInputsMappings[m.path] as VenusToSignalKMapping[]
+      mappings = this.digitalInputsMappings[m.path]
     } else {
-      mappings = this.venusToSignalKMapping[m.path] as VenusToSignalKMapping[]
-      if (!mappings) {
-        for (const mapping of this.regexMappings) {
-          if (mapping.regex.test(m.path)) {
-            mappings = mapping.mappings
-            break
-          }
-        }
-      }
+      mappings =
+        this.venusToSignalKMapping[m.path] ??
+        this.regexMappings.find((mapping) => mapping.regex.test(m.path))
+          ?.mappings
     }
 
     if (mappings === undefined || mappings.length === 0) {
-      this.unmatchedPaths.push(m.path)
-      /*
-      if ( this.state.loggedUnknowns.indexOf(m.path) == -1) {
-        console.log(JSON.stringify(m))
-        this.state.loggedUnknowns.push(m.path)
-      }
-      */
+      this.unmatchedPaths.add(m.path)
       return deltas
     }
 
-    if (m.venusName === undefined) {
-      m.venusName = 'venus'
+    m.venusName ??= 'venus'
+
+    for (const mapping of mappings) {
+      const delta = this.mapMessage(m, mapping, deltas)
+      if (delta) {
+        deltas.push(delta)
+      }
     }
-
-    mappings.forEach((mapping) => {
-      let theValue = m.value
-
-      if (
-        (mapping.requiresInstance === undefined || mapping.requiresInstance) &&
-        m.instanceName === undefined
-      ) {
-        debug(`mapping: skipping: ${m.senderName} ${mapping.requiresInstance}`)
-        return
-      }
-
-      const thePath =
-        typeof mapping.path === 'function' ? mapping.path(m) : mapping.path
-
-      if (thePath === undefined) {
-        return
-      }
-
-      if (mapping.conversion && !Array.isArray(theValue) && theValue != null) {
-        theValue = mapping.conversion(m, thePath, false)
-      }
-
-      if (Array.isArray(theValue)) {
-        // seem to get this for unknown values
-        theValue = null
-      }
-
-      if (
-        !mapping.sendNulls &&
-        (theValue === undefined || theValue === null) &&
-        this.state.knownPaths.indexOf(thePath) === -1
-      ) {
-        debug('mapping: no value')
-        return
-      }
-
-      if (thePath !== undefined && theValue !== undefined) {
-        if (this.state.knownPaths.indexOf(thePath) == -1) {
-          this.state.knownPaths.push(thePath)
-          if (this.app) {
-            let meta: any = {}
-            if (mapping.units) {
-              meta.units = mapping.units
-            }
-
-            if (mapping.meta) {
-              const mappingMeta =
-                typeof mapping.meta === 'function'
-                  ? mapping.meta(m)
-                  : mapping.meta
-              if (mappingMeta) {
-                meta = { ...meta, ...mappingMeta }
-              }
-            }
-
-            if (Object.keys(meta).length > 0) {
-              //console.log(`sending meta for ${thePath}: ${JSON.stringify(meta)}`)
-              const delta: Delta = {
-                updates: [
-                  {
-                    meta: [{ path: thePath as Path, value: meta }]
-                  }
-                ]
-              }
-              deltas.push(delta)
-            }
-          }
-
-          const putSupport = mapping.putSupport && mapping.putSupport(m)
-          if (putSupport && this.putRegistrar) {
-            let putPath
-            if (putSupport.putPath) {
-              putPath = putSupport.putPath(m)
-            }
-            this.putRegistrar(
-              thePath,
-              m,
-              putSupport.conversion,
-              putSupport.confirmChange,
-              putPath
-            )
-          }
-        }
-        if (
-          !this.options.blacklist ||
-          this.options.blacklist.indexOf(thePath) == -1
-        ) {
-          const delta = makeDelta(this.app, m, thePath, theValue)
-
-          deltas.push(delta)
-        }
-      }
-    })
 
     debug(`produced ${deltas.length} deltas`)
     this.logTestMessage(m, deltas)
     return deltas
+  }
+
+  /** Adds any meta delta to `deltas` and returns the value delta, if any. */
+  private mapMessage(
+    m: Message,
+    mapping: VenusToSignalKMapping,
+    deltas: Delta[]
+  ) {
+    if (
+      (mapping.requiresInstance ?? true) &&
+      (m.instanceName as string | undefined) === undefined
+    ) {
+      debug(`mapping: skipping: ${m.senderName}`)
+      return undefined
+    }
+
+    const thePath =
+      typeof mapping.path === 'function' ? mapping.path(m) : mapping.path
+    if (thePath === undefined) {
+      return undefined
+    }
+
+    let theValue: Value | undefined = m.value
+    if (mapping.conversion && !Array.isArray(theValue) && theValue !== null) {
+      theValue = mapping.conversion(m, thePath, false)
+    }
+
+    if (Array.isArray(theValue)) {
+      // Venus sends an empty array for an unknown value
+      theValue = null
+    }
+
+    const known = this.state.knownPaths.includes(thePath)
+    if (
+      !mapping.sendNulls &&
+      (theValue === undefined || theValue === null) &&
+      !known
+    ) {
+      debug('mapping: no value')
+      return undefined
+    }
+
+    if (theValue === undefined) {
+      return undefined
+    }
+
+    if (!known) {
+      this.state.knownPaths.push(thePath)
+      const meta = this.metaFor(m, mapping)
+      if (meta) {
+        deltas.push({
+          updates: [{ meta: [{ path: thePath as Path, value: meta }] }]
+        })
+      }
+      this.registerPut(m, mapping, thePath)
+    }
+
+    if (this.options.blacklist?.includes(thePath)) {
+      return undefined
+    }
+    return makeDelta(m, thePath, theValue)
+  }
+
+  private metaFor(
+    m: Message,
+    mapping: VenusToSignalKMapping
+  ): MetaValue | undefined {
+    let meta: MetaValue = {}
+    if (mapping.units) {
+      meta.units = mapping.units
+    }
+    const mappingMeta =
+      typeof mapping.meta === 'function' ? mapping.meta(m) : mapping.meta
+    if (mappingMeta) {
+      meta = { ...meta, ...mappingMeta }
+    }
+    return Object.keys(meta).length > 0 ? meta : undefined
+  }
+
+  private registerPut(
+    m: Message,
+    mapping: VenusToSignalKMapping,
+    path: string
+  ) {
+    const putSupport = mapping.putSupport?.(m)
+    if (putSupport && this.putRegistrar) {
+      this.putRegistrar(
+        path,
+        m,
+        putSupport.conversion,
+        putSupport.confirmChange,
+        putSupport.putPath?.(m)
+      )
+    }
   }
 
   getKnownPaths() {
@@ -239,125 +269,91 @@ export class VenusToSignalK {
   }
 
   hasCustomName(service: string) {
-    return servicesWithCustomNames.indexOf(service) != -1
+    return servicesWithCustomNames.includes(service)
   }
 
   private getAlarmDelta(msg: Message) {
     if (msg.senderName.startsWith('com.victronenergy.tank')) {
-      //ignore for now
-      return
+      return undefined
     }
 
-    let name = msg.path.substring(1).replace(/\//g, '.') // alarms.LowVoltage
-    name = name.substring(name.indexOf('.') + 1) // LowVoltate
-    name = name.charAt(0).toLowerCase() + name.substring(1) // lowVoltate
+    let name = msg.path.substring(1).replace(/\//g, '.') // Alarms.LowVoltage
+    name = name.substring(name.indexOf('.') + 1) // LowVoltage
+    name = name.charAt(0).toLowerCase() + name.substring(1) // lowVoltage
 
-    let path = makePath(msg, `${msg.instanceName}.${name}`)
-    if (!path) {
-      path = `electrical.venus.${msg.instanceName}.${name}`
-    }
+    const path =
+      makePath(msg, `${msg.instanceName}.${name}`) ??
+      `electrical.venus.${msg.instanceName}.${name}`
     const npath = 'notifications.' + path
     const value = this.convertAlarmToNotification(msg, npath)
-    return value ? makeDelta(this.app, msg, npath, value) : null
+    return value ? makeDelta(msg, npath, value) : undefined
   }
 
-  private convertAlarmToNotification(m: Message, path: string) {
-    let value
-    let message
-
-    if (!this.app || !this.app.getSelfPath) {
-      return
+  private convertAlarmToNotification(
+    m: Message,
+    path: string
+  ): Notification | undefined {
+    const message =
+      typeof m.value === 'string' ? m.value : (m.path.split('/')[2] ?? m.path)
+    const existing = existingNotification(this.app, path)
+    if (m.value === null || Number(m.value) === 0) {
+      return existing && existing.state !== 'normal'
+        ? { state: 'normal', message }
+        : undefined
     }
-
-    if (typeof m.value === 'string') {
-      message = m.value
-    } else {
-      message = m.path.split('/')[2]
+    return {
+      state: Number(m.value) === 1 ? 'warn' : 'alarm',
+      message,
+      method: alarmMethod(existing)
     }
-    const existing = this.app.getSelfPath(path)
-    if (m.value == null || m.value == 0) {
-      if (existing && existing.value && existing.value.state !== 'normal') {
-        value = { state: 'normal', message: message }
-      }
-    } else {
-      let method = ['visual', 'sound']
-      // a notification cleared to normal carries no method
-      if (existing && existing.value && Array.isArray(existing.value.method)) {
-        method = existing.value.method
-      }
-
-      value = {
-        state: m.value == 1 ? 'warn' : 'alarm',
-        message: message,
-        method
-      }
-    }
-
-    return value
   }
 
-  private logTestMessage(message: Message, deltas: any[]) {
-    if (
-      this.makeTestLog &&
-      this.logged.indexOf(message.senderName + message.path) === -1
-    ) {
-      this.logged.push(message.senderName + message.path)
-      const log = {
-        message: message,
-        deltas: deltas
-      }
+  private logTestMessage(message: Message, deltas: Delta[]) {
+    const key = message.senderName + message.path
+    if (this.makeTestLog && !this.logged.has(key)) {
+      this.logged.add(key)
       fs.appendFileSync(
         '/tmp/signalk-venus-test.log',
-        JSON.stringify(log) + '\n'
+        JSON.stringify({ message, deltas }) + '\n'
       )
     }
   }
+}
+
+// A notification cleared to normal carries no method; one the user silenced
+// keeps the method they left.
+function alarmMethod(existing: Notification | undefined) {
+  return Array.isArray(existing?.method) ? existing.method : ['visual', 'sound']
 }
 
 export function convertErrorToNotification(
   app: ServerAPI,
   m: Message,
   path: string
-) {
-  let value
+): Notification | undefined {
+  const existing = existingNotification(app, path)
 
-  const existing = app.getSelfPath(path)
-
-  if (m.value == 0) {
-    if (existing && existing.value && existing.value.state !== 'normal') {
-      value = { state: 'normal', message: 'No Error' }
-    }
-  } else {
-    let msg
-    if (chargerErrorServices.some((s) => m.senderName.startsWith(s))) {
-      msg = chargerErrorCodeMap[m.value]
-    }
-
-    if (!msg) {
-      // Over MQTT a message has no text: never show "undefined".
-      msg = m.text
-        ? `Unknown Error ${m.value}: ${m.text}`
-        : `Unknown Error ${m.value}`
-    }
-
-    let method = ['visual', 'sound']
-    // a notification cleared to normal carries no method
-    if (existing && existing.value && Array.isArray(existing.value.method)) {
-      method = existing.value.method
-    }
-
-    value = {
-      state: 'alarm',
-      message: msg,
-      method
-    }
+  if (Number(m.value) === 0) {
+    return existing && existing.state !== 'normal'
+      ? { state: 'normal', message: 'No Error' }
+      : undefined
   }
 
-  return value
+  const known = chargerErrorServices.some((s) => m.senderName.startsWith(s))
+    ? chargerErrorCodeMap[Number(m.value)]
+    : undefined
+  // Over MQTT a message has no text: never show "undefined".
+  const message =
+    known ??
+    (m.text
+      ? `Unknown Error ${valueText(m.value)}: ${m.text}`
+      : `Unknown Error ${valueText(m.value)}`)
+
+  return { state: 'alarm', message, method: alarmMethod(existing) }
 }
 
 export function percentToRatio(msg: Message) {
-  return msg.value / 100.0
+  return Number(msg.value) / 100.0
 }
 
 const stateMaps: { [key: string]: { [key: number]: string } } = {
@@ -484,19 +480,17 @@ export function isVEBus(msg: Message) {
 }
 
 export function convertSystemState(msg: Message) {
-  return systemStateMap[Number(msg.value)] || String(msg.value)
+  return systemStateMap[Number(msg.value)] ?? valueText(msg.value)
 }
 export function convertMppOperationMode(msg: Message) {
-  return mppOperationModeMap[Number(msg.value)] || String(msg.value)
+  return mppOperationModeMap[Number(msg.value)] ?? valueText(msg.value)
 }
 
-export function convertState(
-  msg: Message,
-  _path?: string,
-  _forInverter?: boolean
-) {
-  const map = stateMaps[senderNamePrefix(msg.senderName)]
-  return (map && map[Number(msg.value)]) || String(msg.value)
+export function convertState(msg: Message) {
+  return (
+    stateMaps[senderNamePrefix(msg.senderName)]?.[Number(msg.value)] ??
+    valueText(msg.value)
+  )
 }
 
 /*
@@ -519,7 +513,9 @@ const convertRunningByConditionMap: { [key: number]: string } = {
 }
 
 export function convertRunningByConditionCode(msg: Message) {
-  return convertRunningByConditionMap[msg.value] || String(msg.value)
+  return (
+    convertRunningByConditionMap[msg.value as number] || valueText(msg.value)
+  )
 }
 
 const convertRuuivStatusMap: { [key: number]: string } = {
@@ -531,7 +527,7 @@ const convertRuuivStatusMap: { [key: number]: string } = {
 }
 
 export function convertRuuivStatus(msg: Message) {
-  return convertRuuivStatusMap[msg.value] || String(msg.value)
+  return convertRuuivStatusMap[Number(msg.value)] ?? valueText(msg.value)
 }
 
 const servicesWithCustomNames: string[] = [
@@ -545,13 +541,15 @@ const servicesWithCustomNames: string[] = [
   'com.victronenergy.switch'
 ]
 
+const veBusModes: Record<number, string> = {
+  1: 'charger only',
+  2: 'inverter only',
+  3: 'on',
+  4: 'off'
+}
+
 const modeMaps: { [key: string]: { [key: number]: string } } = {
-  'com.victronenergy.vebus': {
-    1: 'charger only',
-    2: 'inverter only',
-    3: 'on',
-    4: 'off'
-  },
+  'com.victronenergy.vebus': veBusModes,
   'com.victronenergy.charger': {
     0: 'off',
     1: 'on',
@@ -597,25 +595,22 @@ const statePropName: { [key: string]: string } = {
 }
 
 export function getStatePropName(msg: Message) {
-  return statePropName[senderNamePrefix(msg.senderName)] || 'state'
+  return statePropName[senderNamePrefix(msg.senderName)] ?? 'state'
 }
 
-export function convertVeBusModeString(value: string) {
-  const map = modeMaps['com.victronenergy.vebus']
-  const entry = Object.entries(map).find((entry) => {
-    return entry[1] === value
-  })
+export function convertVeBusModeString(value: Value) {
+  const entry = Object.entries(veBusModes).find((entry) => entry[1] === value)
   return entry !== undefined ? Number(entry[0]) : undefined
 }
 
-export function convertVeBusMode(value: any) {
-  const modeMap = modeMaps['com.victronenergy.vebus']
-  return (modeMap && modeMap[Number(value)]) || 'unknown'
+export function convertVeBusMode(value: Value) {
+  return veBusModes[Number(value)] ?? 'unknown'
 }
 
 export function convertMode(msg: Message) {
-  const modeMap = modeMaps[senderNamePrefix(msg.senderName)]
-  return (modeMap && modeMap[Number(msg.value)]) || 'unknown'
+  return (
+    modeMaps[senderNamePrefix(msg.senderName)]?.[Number(msg.value)] ?? 'unknown'
+  )
 }
 
 const acinSourceMap: { [key: number]: string } = {
@@ -776,26 +771,23 @@ const fluidTypeMapping: { [key: number]: string } = {
 }
 
 export function getFluidType(typeId: number) {
-  return fluidTypeMapping[typeId] || 'unknown'
+  return fluidTypeMapping[typeId] ?? 'unknown'
 }
 
 export function getTemperaturePath(
   m: Message,
-  options: any,
+  options: Partial<Config>,
   name = 'temperature'
 ) {
-  if (options.temperatureMappings) {
-    const mapping = options.temperatureMappings.find(
-      (mapping: any) => mapping.venusId == m.instanceName
-    )
-    if (mapping) {
-      let path = mapping.signalkPath
-      if (name !== 'temperature') {
-        const parts = path.split('.')
-        path = parts.slice(0, parts.length - 1).join('.') + `.${name}`
-      }
-      return path
+  const mapping = options.temperatureMappings?.find(
+    (mapping) => String(mapping.venusId) === m.instanceName
+  )
+  if (mapping) {
+    if (name === 'temperature') {
+      return mapping.signalkPath
     }
+    const parts = mapping.signalkPath.split('.')
+    return parts.slice(0, parts.length - 1).join('.') + `.${name}`
   }
 
   if (m.temperatureType === 1) {
@@ -824,27 +816,15 @@ export function mapInputState(msg: Message) {
   return inputStateMapping[Number(msg.value)] || 'unknown'
 }
 
-function makeDelta(
-  app: ServerAPI,
-  m: Message,
-  path: string,
-  value: any
-): Delta {
-  const delta: Delta = {
+function makeDelta(m: Message, path: string, value: Value): Delta {
+  return {
     updates: [
       {
-        $source: `venus.${m.senderName.replace(/\:/g, '')}` as SourceRef,
-        values: [
-          {
-            path: path as Path,
-            value: value
-          }
-        ]
+        $source: `venus.${m.senderName.replace(/:/g, '')}` as SourceRef,
+        values: [{ path: path as Path, value }]
       }
     ]
   }
-
-  return delta
 }
 
 export const modeNumberMeta = {
@@ -917,10 +897,7 @@ export function makePath(
   } else if (msg.senderName.startsWith('com.victronenergy.inverter')) {
     type = 'inverters'
   } else if (msg.senderName.startsWith('com.victronenergy.vebus')) {
-    type =
-      vebusIsInverterValue === undefined || vebusIsInverterValue === false
-        ? 'chargers'
-        : 'inverters'
+    type = vebusIsInverterValue ? 'inverters' : 'chargers'
   } else if (msg.senderName.startsWith('com.victronenergy.tank')) {
     type = 'tanks'
   } else if (msg.senderName.startsWith('com.victronenergy.switch')) {
@@ -929,7 +906,7 @@ export function makePath(
     msg.senderName.startsWith('com.victronenergy.system') ||
     msg.senderName.startsWith('com.victronenergy.settings')
   ) {
-    type = msg.venusName
+    type = msg.venusName ?? 'venus'
   } else {
     const parts = msg.senderName.split('.')
     if (parts.length > 2) {
@@ -939,5 +916,5 @@ export function makePath(
       return undefined
     }
   }
-  return 'electrical.' + type + '.' + (path || '')
+  return `electrical.${type}.${path ?? ''}`
 }

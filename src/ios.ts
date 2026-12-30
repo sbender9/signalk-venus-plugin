@@ -1,14 +1,14 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import { VenusToSignalK } from './venusToDeltas'
-import { ServerAPI } from '@signalk/server-api'
-;(global as any).getToDelta = (putRegistrar: any) => {
-  const vsk = new VenusToSignalK(
-    {
-      getSelfPath: (_path: string) => undefined
-    } as ServerAPI,
-    {},
-    { usePosition: true },
-    putRegistrar
-  )
+import type { ServerAPI } from '@signalk/server-api'
+import { VenusToSignalK, type PutRegistrar } from './venusToDeltas.js'
+
+// WilhelmSK connects to Venus devices directly and converts their messages
+// with this bundle (vite.ios.config.ts) instead of running the plugin.
+declare global {
+  var getToDelta: (putRegistrar: PutRegistrar) => VenusToSignalK['toDelta']
+}
+
+globalThis.getToDelta = (putRegistrar) => {
+  const app = { getSelfPath: () => undefined } as unknown as ServerAPI
+  const vsk = new VenusToSignalK(app, {}, putRegistrar)
   return vsk.toDelta.bind(vsk)
 }

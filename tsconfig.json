@@ -1,17 +1,20 @@
 {
-  "extends": "@tsconfig/node20/tsconfig.json",
   "compilerOptions": {
-    "outDir": "${configDir}/dist",
-    "rootDir": "${configDir}/src",
-    "allowJs": true,
-    "typeRoots": ["./node_modules/@types"],
-    "resolveJsonModule": true,
-    "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true
+    "target": "ES2022",
+    // Real ESM output: nodenext makes tsc require the `.js` extension on
+    // relative imports, which Node's ESM loader needs at runtime.
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "noEmit": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true
   },
-  "ts-node": {
-    "files": true
-  },
-  "include": ["./src/**/*.ts"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "dist", "test"]
 }
