@@ -1,6 +1,6 @@
-import { expect } from 'chai'
+import { describe, it, expect } from 'vitest'
 import { ServerAPI } from '@signalk/server-api'
-import { convertErrorToNotification, Message } from '../src/venusToDeltas'
+import { convertErrorToNotification, Message } from '../src/venusToDeltas.js'
 
 const app = { getSelfPath: () => undefined } as unknown as ServerAPI
 
